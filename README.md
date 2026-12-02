@@ -54,7 +54,7 @@ Parent-chat status notes and other extension notes are not voice sources.
    - **Short** — 2-3 sentences: just the conclusion + any essential number.
 2. Emit `pi.sendMessage({ customType: "voice-reply", details: { <variant>: text } }, { triggerTurn: false })`.
    Pi never starts a model turn for it (mid-run it waits until the turn ends).
-3. Custom messages are stripped from the model's context (`context` event), so
+3. Only this extension's own `voice-reply` messages are stripped from the model's context (`context` event); other extensions' custom messages are left alone, so
    the conversation stays clean. A failed rewrite briefly sets the `voice-reply`
    status to `failed`, so clients can stop waiting without parsing the warning text.
 

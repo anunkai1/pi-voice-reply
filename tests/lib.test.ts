@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	keepInModelContext,
+	stripOwnMessages,
 	assistantText,
 	fallbackNotice,
 	logVoiceFailure,
@@ -240,16 +241,40 @@ describe("keepInModelContext", () => {
 		expect(keepInModelContext({ role: "toolResult" })).toBe(true);
 	});
 
-	it("strips display-only custom messages, including voice replies", () => {
+	it("strips only this extension's own voice-reply message", () => {
 		expect(keepInModelContext({ role: "custom", customType: "voice-reply" })).toBe(false);
-		expect(keepInModelContext({ role: "custom", customType: "note" })).toBe(false);
-		expect(keepInModelContext({ role: "custom", customType: "note", details: { source: "other" } })).toBe(false);
 	});
 
-	it("keeps the claude-delegate prompt and reply notes", () => {
-		expect(keepInModelContext({ role: "custom", customType: "claude-prompt" })).toBe(true);
-		expect(
-			keepInModelContext({ role: "custom", customType: "note", details: { source: "claude-delegate" } }),
-		).toBe(true);
+	it("keeps other extensions' custom messages", () => {
+		for (const customType of [
+			"vision-proxy-description",
+			"delegation-report-reminder",
+			"session-recovery",
+			"session-recovery-notice",
+			"claude-prompt",
+			"note",
+		]) {
+			expect(keepInModelContext({ role: "custom", customType })).toBe(true);
+		}
+	});
+});
+
+describe("stripOwnMessages (context handler)", () => {
+	const foreign = [
+		{ role: "custom", customType: "vision-proxy-description", content: "a cat" },
+		{ role: "custom", customType: "delegation-report-reminder", content: "report back" },
+		{ role: "custom", customType: "session-recovery", content: "resume here" },
+		{ role: "custom", customType: "note", details: { source: "other" }, content: "n" },
+	];
+
+	it("removes voice-reply and leaves every foreign message untouched, in order", () => {
+		const user = { role: "user", content: "hi" };
+		const own = { role: "custom", customType: "voice-reply", details: { short: "x" } };
+		const out = stripOwnMessages([user, foreign[0], own, foreign[1], foreign[2], foreign[3]]);
+		expect(out).toEqual([user, ...foreign]);
+	});
+
+	it("returns undefined (context untouched) when none of our messages are present", () => {
+		expect(stripOwnMessages([{ role: "user" }, ...foreign])).toBeUndefined();
 	});
 });

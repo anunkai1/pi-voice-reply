@@ -42,7 +42,8 @@ import { resolve } from "node:path";
 import {
 	assistantText,
 	fallbackNotice,
-	keepInModelContext,
+	stripOwnMessages,
+	VOICE_REPLY_MESSAGE_TYPE,
 	logVoiceFailure,
 	parseVoiceLastArgs,
 	pickVoiceSource,
@@ -376,7 +377,7 @@ export default function (pi: ExtensionAPI) {
 	): void => {
 		pi.sendMessage(
 			{
-				customType: "voice-reply",
+				customType: VOICE_REPLY_MESSAGE_TYPE,
 				content: "voice reply ready",
 				display: true,
 				details,
@@ -386,14 +387,13 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	/**
-	 * Strip display-only custom messages (including voice-reply) from the
-	 * context before each LLM call so they never enter the model prompt.
+	 * Strip only our own display-only voice-reply messages from the context
+	 * before each LLM call. Other extensions' custom messages stay untouched.
 	 */
 	pi.on("context", async (event) => {
 		// biome-ignore lint/suspicious/noExplicitAny: AgentMessage union is wide
-		const filtered = event.messages.filter((m: any) => keepInModelContext(m));
-		if (filtered.length === event.messages.length) return;
-		return { messages: filtered };
+		const messages = stripOwnMessages(event.messages as any[]);
+		return messages ? { messages } : undefined;
 	});
 
 	/**

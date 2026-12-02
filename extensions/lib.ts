@@ -179,22 +179,29 @@ export function pickVoiceSource(
 	return { text: newest, matched: false };
 }
 
+/** The one custom message type this extension emits (display-only). */
+export const VOICE_REPLY_MESSAGE_TYPE = "voice-reply";
+
 /**
- * True for the custom messages that must stay in the model's context. Every
- * other custom message is a display-only note for the browser and is stripped
- * before each LLM call. The claude-delegate extension is the exception: its
- * prompt and reply notes record what Claude Code did in the chat, and it
- * reshapes them in its own context hook, so they must survive this filter.
+ * False only for this extension's own display-only `voice-reply` message,
+ * which must never enter the model prompt. Every other message, including
+ * other extensions' custom messages (vision descriptions, delegation
+ * reminders, session recovery, claude-delegate notes), is left untouched.
  */
 export function keepInModelContext(message: {
 	role?: string;
 	customType?: string;
-	details?: unknown;
 }): boolean {
-	if (message.role !== "custom") return true;
-	if (message.customType === "claude-prompt") return true;
-	return (
-		message.customType === "note" &&
-		(message.details as { source?: unknown } | undefined)?.source === "claude-delegate"
-	);
+	return !(message.role === "custom" && message.customType === VOICE_REPLY_MESSAGE_TYPE);
+}
+
+/**
+ * The `context` handler's whole job: the messages minus our own voice-reply
+ * ones, or `undefined` (leave the context alone) when there is nothing to remove.
+ */
+export function stripOwnMessages<T extends { role?: string; customType?: string }>(
+	messages: T[],
+): T[] | undefined {
+	const kept = messages.filter(keepInModelContext);
+	return kept.length === messages.length ? undefined : kept;
 }
