@@ -371,139 +371,29 @@ export default function (pi: ExtensionAPI) {
 		return;
 	}
 
-	// Backstop flag: set right before we emit the voice-reply custom
-	// message (see emitVoiceReply). If a race ever lets that emit trigger a
-	// spurious continuation turn, the message_end handler below blanks it so
-	// the client never sees a stray reply. With the idle-defer in place this
-	// rarely (never) fires, but it's cheap insurance.
-	let spuriousTurnPending = false;
-
-	/**
-	 * Emit the voice-reply custom message to clients WITHOUT triggering a
-	 * spurious model turn.
-	 *
-	 * THE BUG THIS FIXES: calling pi.sendMessage(msg, {deliverAs:"steer"})
-	 * from inside the agent_end handler routes to sendCustomMessage's
-	 * streaming branch — the agent is still mid-run when agent_end fires
-	 * (the event is emitted from inside _runAgentPrompt, before the
-	 * post-run drain loop exits). The queued steer is then drained as a
-	 * CONTINUATION TURN: the model runs again on the same context and its
-	 * streamed tokens reach the client as a visible second reply before
-	 * message_end can blank them — exactly the "it replied twice"
-	 * symptom users hit when saying "reply in voice".
-	 *
-	 * THE FIX: don't emit from inside the handler. Defer the emit to the
-	 * macrotask queue and poll ctx.isIdle() until the run loop has fully
-	 * unwound (isStreaming false). sendCustomMessage then takes its idle
-	 * branch, which persists the custom_message and emits message_start /
-	 * message_end but queues NOTHING — so there is no continuation and no
-	 * spurious turn.
-	 *
-	 * We must NOT await isIdle() inside the handler itself: the run loop
-	 * cannot exit (and flip isStreaming off) until the handler returns, so
-	 * blocking on it would deadlock. Fire-and-forget is the only safe shape.
-	 */
 	const emitVoiceReply = (
-		ctx: ExtensionContext | undefined,
-		// Partial by design: /voice-last <variant> emits ONE variant at a
-		// time, so only the generated key is present. The client merges it
-		// onto the assistant message without clearing previously-generated
-		// variants.
-		// `match` echoes the --match hint that picked the source reply, so the
-		// client merges the variant onto THAT message rather than the newest one.
 		details: { long?: string; medium?: string; short?: string; match?: string },
 	): void => {
-		const fire = (): void => {
-			spuriousTurnPending = true;
-			pi.sendMessage(
-				{
-					customType: "voice-reply",
-					content: "voice reply ready",
-					display: true,
-					details,
-				},
-				{ deliverAs: "steer", triggerTurn: false },
-			);
-		};
-		// Deadline guards against an agent that never goes idle (another
-		// extension keeping it busy, or a stuck state): after 5s, emit
-		// anyway and rely on the blanking backstop instead of leaking the
-		// buttons forever.
-		const deadline = Date.now() + 5000;
-		const poll = (): void => {
-			const idle = typeof ctx?.isIdle === "function" ? ctx.isIdle() : true;
-			if (idle || Date.now() >= deadline) fire();
-			else setTimeout(poll, 30);
-		};
-		// setTimeout(0) defers out of the current handler/run-loop onto the
-		// macrotask queue, so the handler returns immediately and the run
-		// loop is free to unwind and flip isStreaming off.
-		setTimeout(poll, 0);
+		pi.sendMessage(
+			{
+				customType: "voice-reply",
+				content: "voice reply ready",
+				display: true,
+				details,
+			},
+			{ triggerTurn: false },
+		);
 	};
 
-	pi.on("session_start", async () => {
-		spuriousTurnPending = false;
-	});
-
 	/**
-	 * Strip custom (non-conversational) messages from the context before
-	 * each LLM call. Our voice-reply message (customType: "voice-reply")
-	 * is a display-only notification for the browser; it must never enter
-	 * the model's context. Without this, the steer-delivered custom
-	 * message's content ("voice reply ready") leaks into the prompt.
+	 * Strip display-only custom messages (including voice-reply) from the
+	 * context before each LLM call so they never enter the model prompt.
 	 */
 	pi.on("context", async (event) => {
 		// biome-ignore lint/suspicious/noExplicitAny: AgentMessage union is wide
 		const filtered = event.messages.filter((m: any) => keepInModelContext(m));
 		if (filtered.length === event.messages.length) return;
 		return { messages: filtered };
-	});
-
-	/**
-	 * Suppress the spurious assistant turn that sendMessage(steer)
-	 * inevitably triggers. The steer delivery mechanism kicks the agent
-	 * loop to process the delivered message; even though we strip custom
-	 * messages from context, the model still runs and produces a brief
-	 * junk reply. We blank it out here so it never reaches the client.
-	 * The spuriousTurnPending flag is set just before sendMessage and
-	 * consumed by the first assistant message_end after it.
-	 */
-	pi.on("message_end", async (event) => {
-		if (spuriousTurnPending && event.message.role === "assistant") {
-			spuriousTurnPending = false;
-			return {
-				message: {
-					...event.message,
-					content: [{ type: "text", text: "" }],
-					stopReason: "stop",
-				},
-			};
-		}
-	});
-
-	/**
-	 * input event: never blocks or transforms the user's prompt; it only
-	 * clears the spurious-turn backstop (see below).
-	 */
-	pi.on("input", async () => {
-		// A fresh user submission starts a real, user-driven turn. Clear
-		// any stale `spuriousTurnPending` flag here so it can never leak
-		// out of the voice-reply turn it was meant for and blank the NEXT
-		// real reply.
-		//
-		// Why this is needed: sendMessage(deliverAs:"steer", triggerTurn:false)
-		// sets spuriousTurnPending=true expecting a spurious follow-up turn
-		// to fire (whose assistant message_end we'd then blank). But with
-		// triggerTurn:false against an idle agent, that spurious turn NEVER
-		// fires — the steer just sits in the queue. The flag then leaks,
-		// and the next real turn's assistant message_end hits it and gets
-		// blanked, making that reply vanish from the client (it shows up
-		// as an empty assistant message that agentchatbox drops). Clearing
-		// on input guarantees the flag is dead before any real reply runs,
-		// while still allowing a genuine spurious turn (if one ever fires
-		// right after sendMessage, before any new input) to be blanked.
-		spuriousTurnPending = false;
-		return { action: "continue" };
 	});
 
 	/**
@@ -540,6 +430,8 @@ export default function (pi: ExtensionAPI) {
 			const picked = pickVoiceSource(messages, match);
 			const lastText = picked.text;
 			if (!lastText.trim()) {
+				ctx.ui?.setStatus?.("voice-reply", "failed");
+				ctx.ui?.setStatus?.("voice-reply", undefined);
 				ctx.ui.notify("No assistant message to voice yet.", "warning");
 				return;
 			}
@@ -554,6 +446,7 @@ export default function (pi: ExtensionAPI) {
 				reportFallback(ctx, result);
 				const text = result.text;
 				if (!text) {
+					ctx.ui?.setStatus?.("voice-reply", "failed");
 					if (ctx.ui?.notify) {
 						ctx.ui.notify(`Voice reply: ${result.error ?? "model produced no output"}.`, "warning");
 					}
@@ -563,12 +456,13 @@ export default function (pi: ExtensionAPI) {
 				// the assistant message alongside any already-generated ones.
 				// `match` (only when the hint actually selected the reply) tells
 				// the client which message that is.
-				emitVoiceReply(ctx, {
+				emitVoiceReply({
 					[variant]: text,
 					...(picked.matched && match ? { match } : {}),
 				});
 			} catch (err) {
 				console.warn("[pi-voice-reply] retroactive rewrite failed:", err);
+				ctx.ui?.setStatus?.("voice-reply", "failed");
 				if (ctx.ui?.notify) {
 					ctx.ui.notify(
 						`Voice reply failed: ${err instanceof Error ? err.message : String(err)}`,

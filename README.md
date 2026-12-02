@@ -52,10 +52,11 @@ Parent-chat status notes and other extension notes are not voice sources.
      emoji/markdown dropped.
    - **Medium** — a spoken summary of at most 150 words.
    - **Short** — 2-3 sentences: just the conclusion + any essential number.
-2. Emit `pi.sendMessage({ customType: "voice-reply", details: { <variant>: text } })`.
-3. Custom messages are stripped from the model's context (`context` event), and
-   the spurious follow-up turn that `sendMessage(steer)` triggers is blanked, so
-   the conversation stays clean.
+2. Emit `pi.sendMessage({ customType: "voice-reply", details: { <variant>: text } }, { triggerTurn: false })`.
+   Pi never starts a model turn for it (mid-run it waits until the turn ends).
+3. Custom messages are stripped from the model's context (`context` event), so
+   the conversation stays clean. A failed rewrite briefly sets the `voice-reply`
+   status to `failed`, so clients can stop waiting without parsing the warning text.
 
 ## Why the same model (not a separate small model)?
 
