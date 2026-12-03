@@ -1,12 +1,8 @@
 /**
  * Unit tests for the pure helpers in extensions/lib.ts.
  *
- * Covers the voice-request trigger matcher (positive cases + the false-
- * positive regressions that motivated the word-boundary rewrite and dropping
- * the bare "in voice" entry), the content-text extractor, and the bounded
- * failure log. The model-rewrite orchestration and emit/defer logic in
- * index.ts are exercised in production by pi; these tests pin the logic
- * they depend on.
+ * Covers command parsing, source selection, content extraction, context
+ * filtering and the bounded failure log.
  */
 
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -14,13 +10,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-	keepInModelContext,
-	stripOwnMessages,
 	assistantText,
 	fallbackNotice,
+	keepInModelContext,
+	latestVoiceSource,
 	logVoiceFailure,
 	parseVoiceLastArgs,
-	pickVoiceSource,
+	stripOwnMessages,
+	voiceSource,
 } from "../extensions/lib.js";
 
 // ── assistantText ──────────────────────────────────────────────────
@@ -140,97 +137,73 @@ describe("fallbackNotice", () => {
 
 describe("parseVoiceLastArgs", () => {
 	it("keeps the original bare-variant behaviour", () => {
-		expect(parseVoiceLastArgs("long")).toEqual({ variant: "long", match: "" });
-		expect(parseVoiceLastArgs("medium")).toEqual({ variant: "medium", match: "" });
-		expect(parseVoiceLastArgs("med")).toEqual({ variant: "medium", match: "" });
-		expect(parseVoiceLastArgs("m")).toEqual({ variant: "medium", match: "" });
-		expect(parseVoiceLastArgs("short")).toEqual({ variant: "short", match: "" });
-		expect(parseVoiceLastArgs("s")).toEqual({ variant: "short", match: "" });
-		expect(parseVoiceLastArgs("SHORT")).toEqual({ variant: "short", match: "" });
+		expect(parseVoiceLastArgs("long")).toEqual({ variant: "long" });
+		expect(parseVoiceLastArgs("medium")).toEqual({ variant: "medium" });
+		expect(parseVoiceLastArgs("med")).toEqual({ variant: "medium" });
+		expect(parseVoiceLastArgs("m")).toEqual({ variant: "medium" });
+		expect(parseVoiceLastArgs("short")).toEqual({ variant: "short" });
+		expect(parseVoiceLastArgs("s")).toEqual({ variant: "short" });
+		expect(parseVoiceLastArgs("SHORT")).toEqual({ variant: "short" });
+		expect(parseVoiceLastArgs("")).toEqual({ variant: "long" });
 	});
 
-	it("defaults to long for unknown or empty args", () => {
-		expect(parseVoiceLastArgs("")).toMatchObject({ variant: "long" });
-		expect(parseVoiceLastArgs("banana")).toMatchObject({ variant: "long" });
-	});
-
-	it("parses a quoted --match hint and collapses its whitespace", () => {
-		expect(parseVoiceLastArgs('short --match "Lappy is fully   done\nwith it"')).toEqual({
-			variant: "short",
-			match: "Lappy is fully done with it",
-		});
-	});
-
-	it("ignores a variant word that appears inside the hint", () => {
-		// The variant must come from before --match, or a hint mentioning
-		// "short" would silently switch tiers.
-		expect(parseVoiceLastArgs('long --match "the short version of this"')).toEqual({
+	it("allows targeting a Pi entry with or without a variant", () => {
+		expect(parseVoiceLastArgs("--entry a1b2c3d4")).toEqual({
 			variant: "long",
-			match: "the short version of this",
+			entryId: "a1b2c3d4",
+		});
+		expect(parseVoiceLastArgs("medium --entry a1b2c3d4")).toEqual({
+			variant: "medium",
+			entryId: "a1b2c3d4",
 		});
 	});
 
-	it("handles an unquoted hint and a missing hint", () => {
-		expect(parseVoiceLastArgs("medium --match Lappy")).toEqual({ variant: "medium", match: "Lappy" });
-		expect(parseVoiceLastArgs("medium --match")).toEqual({ variant: "medium", match: "" });
+	it("does not treat malformed targets as unaddressed requests", () => {
+		expect(parseVoiceLastArgs("--entry")).toBeNull();
+		expect(parseVoiceLastArgs("short --entry reply id")).toBeNull();
+		expect(parseVoiceLastArgs('short --match "opening"')).toBeNull();
 	});
 });
 
-// ── pickVoiceSource ────────────────────────────────────────────────
+describe("voiceSource", () => {
+	const answer = {
+		id: "a",
+		type: "message",
+		message: { role: "assistant", content: "Real reply." },
+	};
+	const report = {
+		id: "b",
+		type: "custom_message",
+		customType: "note",
+		content: "Worker report: fixed.",
+		details: { source: "delegate-telegram" },
+	};
+	const status = { ...report, id: "c", content: "Parent status", details: { source: "delegate" } };
 
-describe("pickVoiceSource", () => {
-	const msg = (role: string, text: string) => ({ role, content: [{ type: "text", text }] });
-	const branch = [
-		msg("user", "first question"),
-		msg("assistant", "First reply about deploys."),
-		msg("user", "second question"),
-		msg("assistant", "Second reply about audio."),
-	];
-
-	it("returns the newest assistant reply when there is no hint", () => {
-		expect(pickVoiceSource(branch)).toEqual({ text: "Second reply about audio.", matched: false });
+	it("returns the newest textual reply and its ID, skipping tool-only replies", () => {
+		const empty = {
+			id: "d",
+			type: "message",
+			message: { role: "assistant", content: [{ type: "toolCall" }] },
+		};
+		expect(latestVoiceSource([answer, empty])).toEqual({ entryId: "a", text: "Real reply." });
 	});
 
-	it("honours a hint that names an older reply", () => {
-		expect(pickVoiceSource(branch, "First reply")).toEqual({
-			text: "First reply about deploys.",
-			matched: true,
+	it("voices worker reports by their own entry ID, but not parent status notes", () => {
+		expect(voiceSource(report)).toEqual({ entryId: "b", text: report.content });
+		expect(latestVoiceSource([answer, report, status])).toEqual({
+			entryId: "b",
+			text: report.content,
 		});
+		expect(voiceSource(status)).toBeUndefined();
 	});
 
-	it("is whitespace- and case-insensitive, like the hint the browser sends", () => {
-		expect(pickVoiceSource(branch, "second   reply about")).toEqual({
-			text: "Second reply about audio.",
-			matched: true,
-		});
-	});
-
-	it("falls back to the newest reply when the hint matches nothing", () => {
-		expect(pickVoiceSource(branch, "a reply that is not here")).toEqual({
-			text: "Second reply about audio.",
-			matched: false,
-		});
-	});
-
-	it("skips assistant messages with no text (tool-call-only turns)", () => {
-		const withEmpty = [
-			msg("assistant", "Real reply."),
-			{ role: "assistant", content: [{ type: "toolCall", name: "read" }] },
-		];
-		expect(pickVoiceSource(withEmpty)).toEqual({ text: "Real reply.", matched: false });
-		expect(pickVoiceSource(withEmpty, "Real")).toMatchObject({ matched: true });
-	});
-
-	it("voices worker reports, including older reports selected by hint, but not parent status notes", () => {
-		const report = { role: "custom", customType: "note", content: "Worker report: fixed.", details: { source: "delegate-telegram" } };
-		const status = { ...report, content: "Parent status", details: { source: "delegate" } };
-		expect(pickVoiceSource([...branch, report, status])).toEqual({ text: report.content, matched: false });
-		expect(pickVoiceSource([...branch, report, msg("assistant", "Later answer")], "Worker report")).toEqual({ text: report.content, matched: true });
-		expect(pickVoiceSource([...branch, status]).text).toBe("Second reply about audio.");
-	});
-
-	it("returns empty text when there is no assistant reply at all", () => {
-		expect(pickVoiceSource([msg("user", "hello")])).toEqual({ text: "", matched: false });
+	it("reports no source when there is no assistant reply", () => {
+		expect(
+			latestVoiceSource([
+				{ id: "a", type: "message", message: { role: "user", content: "Hello." } },
+			]),
+		).toBeUndefined();
 	});
 });
 

@@ -1,7 +1,7 @@
 {
   "name": "pi-voice-reply",
   "version": "0.1.0",
-  "description": "On-trigger spoken-summary voice replies for the pi coding agent. Phrase triggers (e.g. \"reply in voice\") or /voice produce long+short listenable variants via the session model (or VOICE_REWRITE_MODEL override with auto-fallback).",
+  "description": "On-request spoken rewrites for the Pi coding agent. Use /voice-last for a long, medium or short version of a session reply.",
   "keywords": ["pi-package", "voice", "tts", "voice-reply"],
   "type": "module",
   "pi": {

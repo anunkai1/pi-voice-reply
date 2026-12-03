@@ -12,12 +12,12 @@
  * agentchatbox (or any RPC/TUI client) renders that custom message as
  * Long/Med/Short speak buttons. The actual audio synthesis happens
  * wherever the client sends the text (agentchatbox POSTs to its /api/tts
- * → Kokoro); this extension only produces the *words*.
+ * → ZONOS3-Mini); this extension only produces the *words*.
  *
  * Why it lives here (in pi, not in agentchatbox): deciding what to say
  * and how to say it is agent logic. agentchatbox stays a transport layer.
  *
- * Why two variants via the session model: the user picks one model for the
+ * Why rewrite via the session model: the user picks one model for the
  * conversation; by default the rewrite reuses that same model (one auth
  * path, one bill). Set VOICE_REWRITE_MODEL="provider/modelId" (e.g.
  * "google/gemini-2.5-flash") to route JUST the spoken rewrite to a faster /
@@ -27,26 +27,16 @@
  * model isn't in the registry or has no configured auth.
  */
 
-import type {
-	ExtensionAPI,
-	ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
-import {
-	createAgentSession,
-	DefaultResourceLoader,
-	ModelRuntime,
-	SessionManager,
-} from "@earendil-works/pi-coding-agent";
-import { homedir } from "node:os";
-import { resolve } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	assistantText,
 	fallbackNotice,
-	stripOwnMessages,
-	VOICE_REPLY_MESSAGE_TYPE,
+	latestVoiceSource,
 	logVoiceFailure,
 	parseVoiceLastArgs,
-	pickVoiceSource,
+	stripOwnMessages,
+	VOICE_REPLY_MESSAGE_TYPE,
+	voiceSource,
 } from "./lib.js";
 
 // ── Configuration ──────────────────────────────────────────────────
@@ -64,11 +54,11 @@ const LONG_PROMPT = [
 	"",
 	"Rules:",
 	"- Keep ALL the substance and detail. Do not drop information.",
-	"- Verbalize numbers, versions, and identifiers the way a person would say them (e.g. \"version two point one\", not \"two dot one dot four beta three\").",
-	"- Replace any table with one sentence describing what it showed (\"a table comparing X across Y\"), and read the key cells in prose only if they matter.",
+	'- Verbalize numbers, versions, and identifiers the way a person would say them (e.g. "version two point one", not "two dot one dot four beta three").',
+	'- Replace any table with one sentence describing what it showed ("a table comparing X across Y"), and read the key cells in prose only if they matter.',
 	"- Skip code blocks entirely. If a code block's purpose matters to the answer, say what it does in one short phrase instead of reading the code.",
 	"- Drop emoji, markdown formatting, sigils, and bare URLs.",
-	"- Open with a very short sentence of two to four words (for example \"Okay, it's done.\"), so speech can start at once.",
+	'- Open with a very short sentence of two to four words (for example "Okay, it\'s done."), so speech can start at once.',
 	"- Use short sentences, one idea each; a sentence of twenty words or more should be split.",
 	"- Sound like a person explaining, not reading a document.",
 	"- Output ONLY the spoken text, nothing else. No preamble, no quotes.",
@@ -89,7 +79,7 @@ const MEDIUM_PROMPT = [
 	"- Verbalize numbers, versions, and identifiers the way a person would say them.",
 	"- Replace any table with one sentence describing what it showed; skip code blocks (say what they do in one short phrase instead of reading the code).",
 	"- Drop emoji, markdown formatting, sigils, and bare URLs.",
-	"- Open with a very short sentence of two to four words (for example \"Okay, it's done.\"), so speech can start at once.",
+	'- Open with a very short sentence of two to four words (for example "Okay, it\'s done."), so speech can start at once.',
 	"- Use short sentences, one idea each; a sentence of twenty words or more should be split.",
 	"- Sound like a person explaining, not reading a document.",
 	"- Output ONLY the summary, nothing else. No preamble, no quotes.",
@@ -106,7 +96,7 @@ const SHORT_PROMPT = [
 	"Rules:",
 	"- Capture only the key conclusion and any single essential number.",
 	"- No code, no tables, no emoji, no markdown.",
-	"- Open with a very short sentence of two to four words (for example \"Okay, it's done.\"), so speech can start at once.",
+	'- Open with a very short sentence of two to four words (for example "Okay, it\'s done."), so speech can start at once.',
 	"- Use short sentences, one idea each; a sentence of twenty words or more should be split.",
 	"- Conversational and concise.",
 	"- Output ONLY the summary, nothing else. No preamble, no quotes.",
@@ -121,14 +111,8 @@ const VARIANT_PROMPTS = {
 	medium: MEDIUM_PROMPT,
 	short: SHORT_PROMPT,
 } as const;
-type VoiceVariant = keyof typeof VARIANT_PROMPTS;
-
-// /voice-last argument parsing (variant + optional --match hint) and the
-// reply-selection logic live in ./lib.ts, unit-tested there.
 
 // ── Helpers ────────────────────────────────────────────────────────
-
-// assistantText moved to ./lib.ts (unit-tested there).
 
 /**
  * Resolve the model for a spoken-rewrite pass.
@@ -139,7 +123,10 @@ type VoiceVariant = keyof typeof VARIANT_PROMPTS;
  * the session model rather than failing the rewrite. See the file header
  * for the rationale.
  */
-function resolveRewriteModel(ctx: ExtensionContext): ExtensionContext["model"] {
+function resolveRewriteModel(
+	ctx: ExtensionContext,
+	sessionModel: ExtensionContext["model"],
+): ExtensionContext["model"] {
 	const override = process.env.VOICE_REWRITE_MODEL?.trim();
 	if (override) {
 		const slash = override.indexOf("/");
@@ -157,7 +144,7 @@ function resolveRewriteModel(ctx: ExtensionContext): ExtensionContext["model"] {
 			);
 		}
 	}
-	return ctx.model;
+	return sessionModel;
 }
 
 /** Human-readable "provider/modelId" for logs + notifications. */
@@ -191,8 +178,13 @@ async function rewriteForSpeech(
 	systemPrompt: string,
 	sourceText: string,
 ): Promise<RewriteResult> {
-	const preferred = resolveRewriteModel(ctx);
-	const sessionModel = ctx.model;
+	// Reuse Pi's registered providers and request-time authentication. Refresh
+	// local configuration before selection, without fetching model catalogues.
+	await ctx.modelRegistry.refresh({ allowNetwork: false });
+	const activeModel = ctx.model;
+	const sessionModel =
+		activeModel && (ctx.modelRegistry.find(activeModel.provider, activeModel.id) ?? activeModel);
+	const preferred = resolveRewriteModel(ctx, sessionModel);
 
 	if (!preferred) {
 		console.warn("[pi-voice-reply] no active model; skipping rewrite");
@@ -200,7 +192,7 @@ async function rewriteForSpeech(
 	}
 
 	const overrideActive =
-		!!process.env.VOICE_REWRITE_MODEL?.trim() && preferred !== sessionModel;
+		preferred.provider !== sessionModel?.provider || preferred.id !== sessionModel?.id;
 
 	// No override configured, or override == session model: single attempt.
 	if (!overrideActive || !sessionModel) {
@@ -260,217 +252,96 @@ function reportFallback(ctx: ExtensionContext, result: RewriteResult): void {
 	ctx.ui?.notify(fallbackNotice(fb, sessionLabel), "warning");
 }
 
-/**
- * Lazily-built, cached ModelRuntime for ephemeral rewrite sessions.
- *
- * createAgentSession authenticates + resolves models through a ModelRuntime,
- * but ExtensionContext only exposes a ModelRegistry (no runtime, authStorage,
- * or agentDir). Building one fresh per button press would re-read models.json
- * + auth.json every time, so cache it for the process lifetime. Reads the
- * global ~/.pi agent dir — the same place the main session loads from.
- *
- * NOTE: this replaces an earlier `AuthStorage.create()` + `ctx.modelRegistry`
- * pair. The Jul 2026 pi build dropped `AuthStorage` from the package's public
- * exports, so `AuthStorage.create()` threw "Cannot read properties of
- * undefined (reading 'create')" — which is what made every voice reply fail
- * with "model produced no output" (the GLM-5.2 fallback hit the same error).
- * `ModelRuntime` is the supported entry point and IS still exported.
- */
-let cachedModelRuntime: Awaited<ReturnType<typeof ModelRuntime.create>> | undefined;
-async function getModelRuntime(): Promise<Awaited<ReturnType<typeof ModelRuntime.create>>> {
-	if (!cachedModelRuntime) cachedModelRuntime = await ModelRuntime.create({});
-	return cachedModelRuntime;
-}
-
-/**
- * Build an ephemeral rewrite session with a SPECIFIC model and run one
- * prompt through it. Throws on model error; returns null on empty output.
- * Extracted from rewriteForSpeech so the fallback orchestrator can call it
- * twice (preferred, then session model) without duplicating the session setup.
- */
+/** A standalone, tool-free model call; no agent session or resource loading. */
 async function runRewriteWithModel(
 	ctx: ExtensionContext,
 	systemPrompt: string,
 	sourceText: string,
 	model: NonNullable<ExtensionContext["model"]>,
 ) {
-
-	const loader = new DefaultResourceLoader({
-		cwd: process.cwd(),
-		agentDir: resolve(homedir(), ".pi"),
-		systemPromptOverride: () => systemPrompt,
-	});
-	await loader.reload();
-
-	const { session } = await createAgentSession({
-		model,
-		tools: [],
-		// Paraphrasing prose for speech needs no chain-of-thought; disable
-		// thinking entirely so the rewrite isn't billed for (and slowed by)
-		// reasoning tokens. Applies whether we fell back to ctx.model or used
-		// a VOICE_REWRITE_MODEL override.
-		thinkingLevel: "off",
-		sessionManager: SessionManager.inMemory(),
-		// createAgentSession resolves auth + models through a ModelRuntime.
-		// ctx exposes only a ModelRegistry (no runtime/authStorage/agentDir),
-		// so pass a lazily-cached ModelRuntime built from the global ~/.pi dir.
-		modelRuntime: await getModelRuntime(),
-		resourceLoader: loader,
-	});
-
-	try {
-		const userMessage =
-			`The assistant's reply to rewrite for speech:\n\n\`\`\`\`${sourceText}\n\`\`\`\``;
-		let out = "";
-		// A failed provider call ends the turn with stopReason "error" and no
-		// text; keep its message so the failure is not reported as "no output".
-		let providerError = "";
-		const unsub = session.subscribe((event) => {
-			if (event.type === "message_end" && event.message.role === "assistant") {
-				out += assistantText(event.message.content);
-				const m = event.message as { stopReason?: string; errorMessage?: string };
-				if (m.stopReason === "error" && m.errorMessage) providerError = m.errorMessage;
-			}
-		});
-		await session.prompt(userMessage);
-		unsub();
-		const cleaned = out.trim();
-		if (!cleaned && providerError) throw new Error(providerError);
-		return cleaned || null;
-	} finally {
-		session.dispose();
+	const result = await ctx.modelRegistry
+		.streamSimple(
+			model,
+			{
+				systemPrompt,
+				messages: [
+					{
+						role: "user",
+						content: `The assistant's reply to rewrite for speech:\n\n\`\`\`\`${sourceText}\n\`\`\`\``,
+						timestamp: Date.now(),
+					},
+				],
+			},
+			{ cacheRetention: "none" },
+		)
+		.result();
+	if (result.stopReason === "error" || result.stopReason === "aborted") {
+		throw new Error(result.errorMessage || `model stopped with ${result.stopReason}`);
 	}
+	return assistantText(result.content).trim() || null;
 }
 
 // ── Extension entry point ──────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
-	// ── SDK-surface guard ───────────────────────────────────────────
-	// A Jul 2026 pi upgrade removed `AuthStorage` from the package's public
-	// exports and silently broke EVERY voice reply — the throw was swallowed
-	// and resurfaced as the misleading "model produced no output". Guard the
-	// exports we now depend on (ModelRuntime / createAgentSession /
-	// SessionManager / DefaultResourceLoader); if a future upgrade renames or
-	// drops any of them, disable the extension with a clear in-chat warning
-	// that names the cause, instead of letting each button press die opaquely.
-	// The voice triggers become no-ops until the extension is updated to match.
-	const sdkOK =
-		typeof createAgentSession === "function" &&
-		typeof DefaultResourceLoader === "function" &&
-		typeof ModelRuntime?.create === "function" &&
-		typeof SessionManager?.inMemory === "function";
-	if (!sdkOK) {
-		pi.on("session_start", async (_event, ctx) => {
-			ctx.ui?.notify(
-				"pi-voice-reply disabled itself: this pi version removed/renamed an SDK export it needs " +
-					"(ModelRuntime / createAgentSession / SessionManager / DefaultResourceLoader). " +
-					"Voice buttons will do nothing until the extension is updated to match — " +
-					"see ~/.pi/agent/voice-reply-failures.jsonl.",
-				"warning",
-			);
-		});
-		return;
-	}
-
-	const emitVoiceReply = (
-		details: { long?: string; medium?: string; short?: string; match?: string },
-	): void => {
-		pi.sendMessage(
-			{
-				customType: VOICE_REPLY_MESSAGE_TYPE,
-				content: "voice reply ready",
-				display: true,
-				details,
-			},
-			{ triggerTurn: false },
-		);
-	};
-
 	/**
 	 * Strip only our own display-only voice-reply messages from the context
 	 * before each LLM call. Other extensions' custom messages stay untouched.
 	 */
 	pi.on("context", async (event) => {
-		// biome-ignore lint/suspicious/noExplicitAny: AgentMessage union is wide
-		const messages = stripOwnMessages(event.messages as any[]);
+		const messages = stripOwnMessages(event.messages);
 		return messages ? { messages } : undefined;
 	});
 
-	/**
-	 * /voice-last [variant] [--match "<hint>"] — retroactive voice reply. Rewrites
-	 * an assistant message into ONE spoken variant — long | medium | short
-	 * (default long) — and emits a voice-reply custom message carrying just that
-	 * variant. The client merges it onto the assistant message so multiple
-	 * presses (e.g. medium then short) accumulate without regeneration.
-	 *
-	 * This is what the browser's per-message LongTTS/MedTTS/ShortTTS buttons
-	 * call: each press generates exactly the tier it asked for, not all three at
-	 * once. Reads the assistant text straight from the session branch (no
-	 * cache), so it's always accurate even across reloads.
-	 *
-	 * Without a hint it voices the most recent reply, as it always did. The
-	 * browser adds --match "<opening words>" when the press came from an older
-	 * row: the hint selects that reply, and is echoed in `details.match` so the
-	 * client shows the text under the row whose button was pressed instead of
-	 * the newest one.
-	 */
 	pi.registerCommand("voice-last", {
-		description:
-			"Generate a spoken voice reply (long|medium|short, default long) for the most recent assistant message, or for the reply named by --match",
+		description: "Generate a spoken reply: /voice-last [long|medium|short] [--entry <id>]",
 		handler: async (args, ctx) => {
-			const { variant, match } = parseVoiceLastArgs(args);
-			// Session-branch messages, in order, for pickVoiceSource().
-			const entries = ctx.sessionManager.getBranch();
-			const messages = [];
-			for (const entry of entries) {
-				// biome-ignore lint/suspicious/noExplicitAny: entry union is wide
-				if (entry && (entry as any).type === "message") messages.push((entry as any).message);
-				else if (entry.type === "custom_message") messages.push({ ...entry, role: "custom" });
-			}
-			const picked = pickVoiceSource(messages, match);
-			const lastText = picked.text;
-			if (!lastText.trim()) {
-				ctx.ui?.setStatus?.("voice-reply", "failed");
-				ctx.ui?.setStatus?.("voice-reply", undefined);
-				ctx.ui.notify("No assistant message to voice yet.", "warning");
-				return;
-			}
-
-			if (ctx.ui?.setStatus) ctx.ui.setStatus("voice-reply", "preparing voice reply…");
+			const request = parseVoiceLastArgs(args);
+			const { setStatus, notify } = ctx.ui;
+			const fail = (text: string) => {
+				setStatus("voice-reply", "failed");
+				notify(text, "warning");
+			};
 			try {
-				const result = await rewriteForSpeech(
-					ctx,
-					VARIANT_PROMPTS[variant],
-					lastText,
-				);
+				if (!request) {
+					fail("Usage: /voice-last [long|medium|short] [--entry <id>]");
+					return;
+				}
+				const { variant, entryId } = request;
+				const entry = entryId ? ctx.sessionManager.getEntry(entryId) : undefined;
+				const source = entryId
+					? entry && voiceSource(entry)
+					: latestVoiceSource(ctx.sessionManager.getBranch());
+				if (!source) {
+					fail(
+						entryId
+							? "That session entry has no reply to voice."
+							: "No assistant message to voice yet.",
+					);
+					return;
+				}
+				setStatus("voice-reply", "preparing voice reply…");
+				const result = await rewriteForSpeech(ctx, VARIANT_PROMPTS[variant], source.text);
 				reportFallback(ctx, result);
 				const text = result.text;
 				if (!text) {
-					ctx.ui?.setStatus?.("voice-reply", "failed");
-					if (ctx.ui?.notify) {
-						ctx.ui.notify(`Voice reply: ${result.error ?? "model produced no output"}.`, "warning");
-					}
+					fail(`Voice reply: ${result.error ?? "model produced no output"}.`);
 					return;
 				}
-				// Emit only the requested variant; the client merges it onto
-				// the assistant message alongside any already-generated ones.
-				// `match` (only when the hint actually selected the reply) tells
-				// the client which message that is.
-				emitVoiceReply({
-					[variant]: text,
-					...(picked.matched && match ? { match } : {}),
-				});
+				pi.sendMessage(
+					{
+						customType: VOICE_REPLY_MESSAGE_TYPE,
+						content: "voice reply ready",
+						display: true,
+						details: { entryId: source.entryId, [variant]: text },
+					},
+					{ triggerTurn: false },
+				);
 			} catch (err) {
 				console.warn("[pi-voice-reply] retroactive rewrite failed:", err);
-				ctx.ui?.setStatus?.("voice-reply", "failed");
-				if (ctx.ui?.notify) {
-					ctx.ui.notify(
-						`Voice reply failed: ${err instanceof Error ? err.message : String(err)}`,
-						"warning",
-					);
-				}
+				fail(`Voice reply failed: ${err instanceof Error ? err.message : String(err)}`);
 			} finally {
-				if (ctx.ui?.setStatus) ctx.ui.setStatus("voice-reply", undefined);
+				setStatus("voice-reply", undefined);
 			}
 		},
 	});

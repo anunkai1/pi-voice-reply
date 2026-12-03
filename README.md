@@ -34,25 +34,26 @@ Then restart pi (or run `/reload`). The extension is global (all sessions).
 
 ## Trigger
 
-Only the explicit command: `/voice-last [long|medium|short] [--match "<opening words>"]`
-(default `long`). Without `--match` it voices the newest assistant reply; with it,
-the reply that starts with those words. There are no trigger phrases and no
-`/voice` command; agentchatbox's Voice mode and speak buttons call `/voice-last`.
-Worker reports (`note` messages with `details.source: "delegate-telegram"`) also
-count as replies, including when selected by an older report's opening words.
-Parent-chat status notes and other extension notes are not voice sources.
+Only the explicit command: `/voice-last [long|medium|short] [--entry <id>]`
+(default `long`). Without `--entry` it voices the newest textual reply on the
+current branch. With `--entry`, it voices only that Pi session entry, or warns
+if it is missing or has no reply text. AgentChatBox's Voice mode and speak
+buttons provide the ID. Worker reports (`note` messages with
+`details.source: "delegate-telegram"`) count as replies too. Parent-chat status
+notes and other extension notes do not.
 
 ## How it works
 
-1. `/voice-last` takes the chosen assistant message's text and runs ONE rewrite
-   pass via an ephemeral `createAgentSession` sub-agent (the session model, or
-   `VOICE_REWRITE_MODEL` if set):
+1. `/voice-last` makes a standalone, tool-free model request with the chosen
+   reply's text. It uses Pi's current model registry and request-time auth
+   (the session model, or `VOICE_REWRITE_MODEL` if set), without loading project
+   resources or starting a second agent session:
    - **Long** — keeps all substance; tables→one-sentence summary; code skipped
      (with a one-phrase description of what it did); numbers/versions verbalized;
      emoji/markdown dropped.
    - **Medium** — a spoken summary of at most 150 words.
    - **Short** — 2-3 sentences: just the conclusion + any essential number.
-2. Emit `pi.sendMessage({ customType: "voice-reply", details: { <variant>: text } }, { triggerTurn: false })`.
+2. Emit `pi.sendMessage({ customType: "voice-reply", details: { entryId, <variant>: text } }, { triggerTurn: false })`.
    Pi never starts a model turn for it (mid-run it waits until the turn ends).
 3. Only this extension's own `voice-reply` messages are stripped from the model's context (`context` event); other extensions' custom messages are left alone, so
    the conversation stays clean. A failed rewrite briefly sets the `voice-reply`
@@ -71,22 +72,23 @@ falls back to the session model, shows a warning and logs the failure to
 ## Client integration
 
 Clients recognize the custom message by `role === "custom"` and
-`customType === "voice-reply"`, then read whichever of `details.long`, `details.medium` and `details.short` is present.
-agentchatbox renders each as a speak button that calls its existing TTS path.
+`customType === "voice-reply"`, then merge the supplied variant (`details.long`,
+`details.medium` or `details.short`) onto the message with Pi entry ID
+`details.entryId`. The same ID is saved for replay. AgentChatBox plays the words
+through its existing TTS path.
 
 ## Development
 
 ```bash
 npm install
-npm test          # vitest — pure-helper unit tests (lib.ts)
+npm test          # pure helpers plus command tests with a fake model registry
 ```
 
 The pure helpers (content extraction, reply selection, the bounded
 failure log) live in [`extensions/lib.ts`](extensions/lib.ts) and are
-unit-tested in [`tests/lib.test.ts`](tests/lib.test.ts). Tool/command wiring
-and the model-rewrite orchestration stay in `extensions/index.ts` (exercised
-in production by `pi`, which provides the `@earendil-works/pi-coding-agent`
-types at load time).
+unit-tested in [`tests/lib.test.ts`](tests/lib.test.ts). The command's entry ID
+and standalone rewrite path are tested in [`tests/command.test.mjs`](tests/command.test.mjs)
+without external model calls.
 
 ## License
 
